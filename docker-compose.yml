@@ -1,0 +1,96 @@
+# Homelab Sentry — full stack, v1.
+#
+# Bring up with:
+#   cp .env.example .env  && edit .env
+#   cp config/services.example.yaml config/services.yaml  && edit
+#   docker compose up -d
+#
+# Override file (docker-compose.override.yaml, gitignored) is the right place
+# to mount host nginx logs / deny-conf dirs.
+#
+# See docs/deployment.md for volume-mount details.
+
+services:
+  sentry-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sentry}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-sentry}
+    volumes:
+      - sentry-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentry}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  sentry-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - sentry-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  sentry-api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PYTHONPATH: /app/backend/src
+    depends_on:
+      sentry-postgres:
+        condition: service_healthy
+      sentry-redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"  # API + WebSocket (homelab-internal only)
+    command: ["sentry-api"]
+    volumes:
+      - ./config:/app/config:ro
+
+  sentry-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PYTHONPATH: /app/backend/src
+    depends_on:
+      sentry-postgres:
+        condition: service_healthy
+      sentry-redis:
+        condition: service_healthy
+      sentry-api:
+        condition: service_started
+    command: ["sentry-worker"]
+    volumes:
+      - ./config:/app/config:ro
+      - sentry-worker-state:/var/lib/sentry
+      # Required cross-container mounts (override in docker-compose.override.yaml):
+      # - /var/log/nginx:/var/log/nginx:ro
+      # - /etc/nginx/sentry:/etc/nginx/sentry
+
+  sentry-frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - sentry-api
+    ports:
+      - "8080:80"  # Admin UI (homelab-internal only)
+
+volumes:
+  sentry-postgres-data:
+  sentry-redis-data:
+  sentry-worker-state:

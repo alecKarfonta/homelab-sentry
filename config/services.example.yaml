@@ -1,0 +1,38 @@
+# Homelab Sentry — example services config
+# Copy to config/services.yaml and edit. Loaded at startup; v2 adds live UI editing.
+#
+# Paths are as seen INSIDE the sentry-worker container. Use volume mounts in
+# docker-compose.override.yaml to make host paths visible at these locations.
+
+services:
+  - name: stocker
+    description: Stock prediction app
+    color: "#2962FF"
+    log_source:
+      type: nginx_file
+      path: /var/log/nginx/stocker.access.log
+      format: combined          # 'combined' (default) or 'json'
+    enforcement:
+      type: nginx_deny_conf
+      deny_conf_path: /etc/nginx/sentry/stocker.conf
+      reload_cmd: ["docker", "exec", "stock-frontend", "nginx", "-s", "reload"]
+      reload_timeout_seconds: 10
+    is_active: true
+    allow_paths:
+      - /healthz
+      - /api/health
+
+  # Example for a second service (uncomment and edit when ready)
+  # - name: grafana
+  #   description: Grafana dashboards
+  #   color: "#F46800"
+  #   log_source:
+  #     type: nginx_file
+  #     path: /var/log/nginx/grafana.access.log
+  #     format: combined
+  #   enforcement:
+  #     type: nginx_deny_conf
+  #     deny_conf_path: /etc/nginx/sentry/grafana.conf
+  #     reload_cmd: ["docker", "exec", "grafana-nginx", "nginx", "-s", "reload"]
+  #     reload_timeout_seconds: 10
+  #   is_active: true

@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Frontend
+node_modules/
+frontend/dist/
+frontend/build/
+
+# Local env / data
+.env
+.env.*
+!.env.example
+postgres-data/
+*.sqlite
+*.db
+*.log
+
+# Git / IDE
+.git/
+.vscode/
+.idea/
