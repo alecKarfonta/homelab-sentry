@@ -1,45 +1,207 @@
 # Homelab Sentry
 
-A self-hosted security monitor and traffic-control plane for homelabs hosting public services. It ingests logs from every service you expose, detects scanners / probes / abuse, shows you what's happening in a beautiful dashboard, and lets you block IPs across all your services from one place.
+A self-hosted security monitor and traffic-control plane for environments that expose services to the internet. Homelab Sentry ingests reverse-proxy access logs, detects scanners and abuse patterns, surfaces them in a dashboard, and lets you block IPs across every protected service from one place.
 
-> **Status:** v1 implementation in progress. See [docs/roadmap.md](docs/roadmap.md) for the phased plan. The v1 stack (FastAPI backend, React dashboard, nginx enforcement worker, Docker Compose) is scaffolded end-to-end against the design docs.
-
----
-
-## Why this exists
-
-The motivating investigation: a stock-prediction homelab service (nginx → FastAPI) saw ~8,350 requests in 24h. Three distinct populations showed up:
-
-1. **One legitimate power user** polling stock prices — ~59% of traffic.
-2. **Background scanner noise (~10–12%)** — a LeakIX distributed scan from 9 DigitalOcean IPs at 01:35 UTC probing `/.env`, `/.git/config`, `/console/`, `/actuator/env`, `/v2/_catalog`; a WordPress attacker hitting `/wp-admin/install.php` 118×; Palo Alto Cortex Xpanse census traffic.
-3. **Real API errors** — minimal, but a dead internal LLM host was being retried 13×.
-
-The interesting part: **none of the scanner traffic was visible in the existing admin panel.** It's served at the nginx layer (returning the SPA shell with 200 for any unknown path) and never reaches FastAPI, so the per-anon-ID abuse system built into that app is blind to it.
-
-That gap is general. Any homelab running multiple public services has the same problem: abuse signal is scattered across per-service logs, detection rules don't compose, and blocking one IP means editing N nginx configs. **Homelab Sentry exists to centralize that.**
+**Status:** v1 is implemented and runnable via Docker Compose. See [docs/roadmap.md](docs/roadmap.md) for what comes next.
 
 ---
 
-## What it does (target state)
+## The problem
 
-- **Ingest** access logs (nginx, Caddy, Traefik, app logs) from every public service, tailing them in real time.
-- **Detect** malicious activity via composable rules: known scanner user-agents, CVE/exploit probe paths, 4xx burst patterns, geographic anomalies, credential-stuffing velocity.
-- **Visualize** everything: live traffic map, top attackers, attack-type breakdowns, per-service timelines, threat intel enrichments.
-- **Enforce** IP blocks across all services from one UI — generates nginx `deny` lists and reloads, or drives a programmatic reverse proxy.
-- **Alert** you when it matters: Slack / Discord / email / webhook on critical events (e.g. new CVE scanner wave, a successful auth from a Tor exit node, repeated 401s from one IP).
+If you run public-facing services behind nginx (or similar), a large share of traffic is often noise: CVE probes, credential stuffing, bot scans, and vulnerability crawlers. That traffic frequently never reaches your application — the reverse proxy answers with a static page or generic 404 — so per-app monitoring and rate limits miss it entirely.
+
+At the same time, abuse signal is scattered: each service has its own log file, each app has its own rules, and blocking one IP means editing multiple configs. Homelab Sentry centralizes ingestion, detection, visibility, and enforcement.
 
 ---
 
-## Tech stack (decided)
+## What it does
 
-| Layer | Choice | Why |
-|---|---|---|
-| Backend | Python 3.12 / FastAPI | Matches the rest of the homelab (stocker); async, great for both HTTP and the long-running log-tail workers. |
-| Storage | PostgreSQL + TimescaleDB (optional) | Postgres for relational state (blocks, rules, services); TimescaleDB hypertables for time-series event storage at scale. |
-| Cache / queues | Redis | Rule-evaluation scratch space, alert dedup, Celery task queue. |
-| Frontend | React 18 + TypeScript + MUI | Dark-theme dashboard matching the homelab aesthetic; charting via Recharts/ECharts. |
-| Reverse-proxy integration | nginx (primary), Caddy/Traefik (later) | Generates deny-lists and reloads; later versions can BE the proxy. |
-| Deployment | Docker Compose | Homelab-native; one `docker-compose up`. |
+| Capability | Description |
+|---|---|
+| **Ingest** | Tails nginx access logs in real time (combined or JSON format). Position-aware — survives restarts without re-reading the whole file. |
+| **Detect** | Composable rules: CVE/exploit probe paths, known scanner user-agents, per-IP rate bursts. Thresholds and auto-block behavior are configurable per rule in the UI. |
+| **Visualize** | Overview, live event stream, attacker leaderboard, analytics charts (severity over time, heatmaps, service traffic, alert trends). |
+| **Enforce** | Writes nginx `deny` lists and reloads the proxy. One block applies everywhere you configure. |
+| **Alert** | In-app alerts with WebSocket toasts. External delivery (Slack, email, webhooks) is planned. |
+| **Scan** | Periodic and on-demand vulnerability scans (HTTP probes, port checks, TLS inspection) against configured targets. |
+
+---
+
+## How deployment works
+
+Homelab Sentry runs as a small Docker Compose stack on a host that can **read** your protected services' access logs and **write** a shared deny-list directory those services include.
+
+```
+  internet
+      │
+      ▼
+┌─────────────────────────────────────────────────────────┐
+│  reverse proxy (nginx) per service                      │
+│    access.log ──read──▶  sentry-worker                  │
+│    include deny.conf ◀──write──  enforcement loop       │
+└─────────────────────────────────────────────────────────┘
+      ▲
+      │  admin browser (VPN / internal network recommended)
+      │
+  sentry-frontend (:8080)  ◀──▶  sentry-api (:8000)
+                                      │
+                               postgres + redis
+```
+
+**Components:** `sentry-api` (REST + WebSocket), `sentry-worker` (ingest, rules, enforcement, scans), `sentry-frontend` (React dashboard), `sentry-postgres`, `sentry-redis`.
+
+Each protected service needs one extra line in its nginx `server` block:
+
+```nginx
+include /etc/nginx/sentry/*.conf;
+```
+
+Sentry generates per-service deny files in that directory. See [integrations/nginx-include.example.conf](integrations/nginx-include.example.conf) and [docs/deployment.md](docs/deployment.md) for the full walkthrough.
+
+---
+
+## Quick start
+
+**Prerequisites:** Docker 24+ and Docker Compose v2. nginx 1.18+ on services you want to protect.
+
+```bash
+git clone https://github.com/alecKarfonta/homelab-sentry.git
+cd homelab-sentry
+./scripts/bootstrap.sh
+```
+
+The bootstrap script creates `.env` and `config/services.yaml` from the examples, generates random secrets, runs migrations, and starts the stack.
+
+| Service | URL |
+|---|---|
+| Dashboard | http://localhost:8080 |
+| API | http://localhost:8000 |
+
+Log in with `SENTRY_ADMIN_EMAIL` / `SENTRY_ADMIN_PASSWORD` from `.env`, then change the password immediately.
+
+### Connect your logs
+
+1. **Edit `config/services.yaml`** — define each service you want to monitor (log path, enforcement path, reload command). Start from [config/services.example.yaml](config/services.example.yaml).
+
+2. **Mount host paths into the worker** — copy [docker-compose.override.example.yaml](docker-compose.override.example.yaml) to `docker-compose.override.yaml` and point at your nginx log directory and deny-conf directory:
+
+   ```yaml
+   services:
+     sentry-worker:
+       volumes:
+         - /var/log/nginx:/var/log/nginx:ro
+         - /etc/nginx/sentry:/etc/nginx/sentry
+   ```
+
+3. **Mount the deny directory on each protected service** (read-only) and add the `include` line above.
+
+4. **Set `ALLOWLIST_IPS` in `.env`** to your home network or VPN egress so you cannot lock yourself out.
+
+5. **Restart the worker:** `docker compose up -d sentry-worker`
+
+Paths in `services.yaml` are as seen **inside the worker container**, not on the host. Use volume mounts to map host paths to those locations.
+
+### Verify it is working
+
+```bash
+# From a non-allowlisted IP, hit a known probe path on a protected service
+curl -I https://your-service.example/.env
+
+# Within ~60s the dashboard should show the event and a detection signal.
+# If auto-block is enabled on the matching rule, subsequent requests return 403.
+```
+
+---
+
+## Configuration
+
+### Single service
+
+One app, one log file, one deny conf — the simplest setup. See the `stocker` example in [config/services.example.yaml](config/services.example.yaml).
+
+### Multiple services, separate logs
+
+Add one entry per service. Each has its own `log_source.path` and `enforcement.deny_conf_path`.
+
+### Edge proxy with a shared access log
+
+When one nginx front door serves many upstreams from a single `access.log`, group services by log path and attribute traffic with `route_prefixes`:
+
+```yaml
+services:
+  - name: edge
+    log_source:
+      path: /var/log/nginx/access.log
+    is_fallback: true          # unmatched paths (probes, unknown routes)
+
+  - name: api
+    log_source:
+      path: /var/log/nginx/access.log
+      route_prefixes: ["/api"]
+    enforcement:
+      type: nginx_deny_conf
+      deny_conf_path: /etc/nginx/sentry/api.conf
+      reload_cmd: ["nginx", "-s", "reload"]
+```
+
+Longest-prefix wins. The fallback service catches scanner traffic that does not match any upstream.
+
+### Vulnerability scans
+
+Add `scan_targets` to a service definition (or trigger manual scans from the UI):
+
+```yaml
+scan_targets:
+  - https://your-service.example
+  - http://10.0.0.5:8080
+```
+
+Scans run on a schedule (`SCAN_INTERVAL_SECONDS` in `.env`, default 6 hours) or on demand from the **Scans** page.
+
+### Environment variables
+
+See [.env.example](.env.example). The important ones:
+
+| Variable | Purpose |
+|---|---|
+| `SENTRY_ADMIN_EMAIL` / `SENTRY_ADMIN_PASSWORD` | Bootstrap admin (first run only) |
+| `ALLOWLIST_IPS` | CIDRs that bypass rules and cannot be blocked |
+| `EVENT_RETENTION_DAYS` | How long raw events are kept |
+| `BLOCK_DEFAULT_TTL_HOURS` | Default block duration when a rule does not specify one |
+| `SCAN_INTERVAL_SECONDS` | Periodic scan interval |
+
+Full reference: [docs/deployment.md](docs/deployment.md).
+
+---
+
+## Dashboard
+
+| Page | Purpose |
+|---|---|
+| **Overview** | At-a-glance stats and recent activity |
+| **Live** | Real-time event stream |
+| **Attackers** | Top external IPs; allowlisted/internal IPs shown separately |
+| **Blocks** | Active, pending, and expired blocks |
+| **Alerts** | Triggered alert history |
+| **Rules** | Enable/disable rules; edit thresholds and auto-block behavior |
+| **Scans** | Vulnerability scan runs and findings |
+| **Analytics** | Charts: severity over time, attack heatmap, service traffic, alert trends |
+| **Services** | Monitored service health and enforcement status |
+| **Audit** | Immutable action log |
+| **Settings** | Password change |
+
+---
+
+## Tech stack
+
+| Layer | Choice |
+|---|---|
+| Backend | Python 3.12, FastAPI |
+| Storage | PostgreSQL |
+| Cache / queues | Redis |
+| Frontend | React 18, TypeScript, MUI, Recharts |
+| Enforcement | nginx deny-list generation + reload |
+| Deployment | Docker Compose |
 
 ---
 
@@ -47,86 +209,37 @@ That gap is general. Any homelab running multiple public services has the same p
 
 ```
 homelab-sentry/
-├── README.md                  # you are here
-├── LICENSE                    # MIT
-├── docker-compose.yml         # full stack: api, worker, frontend, postgres, redis
+├── docker-compose.yml              # full stack
+├── docker-compose.override.example.yaml
 ├── .env.example
-├── .gitignore
-├── docs/                      # design docs (read these first)
-│   ├── architecture.md
-│   ├── data-model.md
-│   ├── detection-rules.md
-│   ├── enforcement.md
-│   ├── ui-design.md
-│   ├── deployment.md
-│   └── roadmap.md
-├── backend/                   # FastAPI app + ingest/rules/enforcement workers
-│   ├── pyproject.toml
-│   ├── alembic.ini
-│   ├── Dockerfile
-│   ├── migrations/            # alembic
-│   └── src/backend/
-│       ├── app.py             # FastAPI factory + uvicorn entrypoint
-│       ├── worker.py          # unified background loop entrypoint
-│       ├── cli.py             # block/unblock/retention/migrate commands
-│       ├── config.py          # env-driven settings + services.yaml loader
-│       ├── db.py redis_client.py logging.py bootstrap.py
-│       ├── models/            # ORM (mirrors data-model.md)
-│       ├── schemas/           # Pydantic API schemas
-│       ├── api/               # routers (auth/events/signals/blocks/...)
-│       ├── auth/              # bcrypt + JWT
-│       ├── ingest/            # nginx parsers + position-aware tailer
-│       ├── rules/             # rule engine + 3 v1 rules
-│       ├── loops/             # rule-engine / dispatcher / enforcement / retention
-│       ├── actions/ ws/       # action dispatch helpers + WebSocket hub
-├── frontend/                  # React 18 + TS + MUI dashboard
-│   ├── package.json vite.config.ts tsconfig.json
-│   ├── Dockerfile nginx.conf
-│   └── src/
-│       ├── theme.ts           # git/system dark palette
-│       ├── App.tsx main.tsx
-│       ├── shell/             # AppShell, TimeRange
-│       ├── pages/             # Overview, Live, Attackers, Blocks, Alerts,
-│       │                      # Rules, Services, Audit, Settings, Login
-│       ├── components/        # SeverityChip, StatCard, PageHeader
-│       └── api.ts types.ts useFeed.ts format.ts auth.tsx
-├── config/
-│   ├── services.example.yaml
-│   └── (services.yaml — gitignored)
-├── integrations/
-│   └── nginx-include.example.conf
-└── scripts/
-    └── bootstrap.sh
+├── config/services.example.yaml
+├── scripts/bootstrap.sh
+├── docs/                           # architecture, deployment, rules, roadmap
+├── backend/                        # FastAPI, ingest, rules, enforcement, scanner
+├── frontend/                       # React dashboard
+└── integrations/                   # nginx include snippet
 ```
 
 ---
 
-## Reading order
+## Documentation
 
-If you're new to the project, read in this order:
+Read in this order:
 
-1. **This README** — the why
-2. [docs/architecture.md](docs/architecture.md) — the shape and component responsibilities
-3. [docs/detection-rules.md](docs/detection-rules.md) — what we actually flag and why
-4. [docs/enforcement.md](docs/enforcement.md) — how a click in the UI becomes a real block
-5. [docs/data-model.md](docs/data-model.md) — the schemas
-6. [docs/ui-design.md](docs/ui-design.md) — what you'll see and click
-7. [docs/roadmap.md](docs/roadmap.md) — when each piece lands
-8. [docs/deployment.md](docs/deployment.md) — how to run it
+1. [docs/architecture.md](docs/architecture.md) — component responsibilities
+2. [docs/deployment.md](docs/deployment.md) — install, volume mounts, operations
+3. [docs/detection-rules.md](docs/detection-rules.md) — what gets flagged
+4. [docs/enforcement.md](docs/enforcement.md) — how blocks become nginx denies
+5. [docs/roadmap.md](docs/roadmap.md) — current scope and future phases
 
 ---
 
-## Quick start (v1)
+## Security notes
 
-```bash
-git clone <repo> ~/homelab-sentry && cd ~/homelab-sentry
-./scripts/bootstrap.sh           # generates .env, applies migrations, brings up stack
-# → UI: http://localhost:8080  API: http://localhost:8000
-```
-
-Log in with the bootstrap admin creds from `.env`, change the password immediately,
-then edit `config/services.yaml` to point the worker at your nginx access log
-(see [docs/deployment.md](docs/deployment.md) for volume mounts).
+- **Do not expose the admin UI to the internet.** Use a VPN, Tailscale, or an internal-only bind.
+- **Set `ALLOWLIST_IPS`** before enabling auto-block rules.
+- **Change the bootstrap password** immediately after first login.
+- **Scope `reload_cmd` carefully** — the worker runs it with the container's privileges.
 
 ---
 
